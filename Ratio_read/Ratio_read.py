@@ -1,4 +1,9 @@
-﻿import csv
+﻿# - 각 채널은 최소 1초 간격으로만 기록
+# - 채널 수가 적어 스캔이 빨라도 1초 미만 중복 기록은 하지 않는다.
+# - 채널 수가 많아 전체 한 바퀴가 1초를 넘으면 실제 스캔 주기를 따른다.
+# - 기록 시점에는 그래프, 게이지, 로그를 동시에 반영
+
+import csv
 import datetime
 import os
 from tkinter import filedialog
@@ -24,7 +29,7 @@ class App:
     def __init__(self, root):
         self.root = root
         self.root.title("Multi Channel Reader")
-        self.root.geometry("1200x700")
+        self.root.geometry("1200x800")
         self.root.minsize(1000, 600)
 
         self.mb_com = tk.StringVar(value="")
@@ -42,26 +47,22 @@ class App:
         self.enabled_channels_snapshot = []
         
         self.log_running = False
-        self.log_thread = None
-        self.log_stop_event = threading.Event()
         self.log_dir = ""
-        self.log_files = {}
-        self.log_writers = {}
         self.logging_channels = []
         self.log_buffers = {}
-
-        # 공유자원 보호
-        self.data_lock = threading.Lock()
-        self.latest_data = {}
-
-        # 각 채널의 최신 데이터 값
-        for ch in range(1,21):
-            self.latest_data[ch] = {"ir": None, "r395": None, "r530": None}
 
         self.current_view_ch = 1  
         self.channel_data = {}
         self.channel_plot_data = {}
         
+        # 채널별 마지막 기록 시각
+        self.last_record_time = {}
+        for ch in range(1, 21):
+            self.last_record_time[ch] = 0.0
+
+        # 기록 최소 간격(초)
+        self.record_interval = 1.0
+
         for ch in range(1,21):
             self.channel_data[ch] = {"ir": "-", "r395": "-", "r530": "-"}
         
@@ -69,7 +70,30 @@ class App:
             self.channel_plot_data[ch] = {"ir": [],"r395": [],"r530": []}
 
         self.regmap = {"scale": 10.0, "addr_ir": 29, "addr_ratio": 57}
+        
+        # IR Size 구간
+        self.ir_bins = [
+            (1, 35),
+            (36, 100),
+            (101, 200),
+            (201, 300),
+            (301, 400),
+            (401, 500),
+            (501, 600),
+            (601, 700),
+            (701, 800),
+            (801, 900),
+            (901, 1000),
+        ]
 
+        # 채널 별 구간 카운트
+        self.channel_bin_counts = {}
+        for ch in range(1,21):
+            self.channel_bin_counts[ch] = [0] * len(self.ir_bins)
+
+        # 구간당 200개면 100%
+        self.bin_target_count = 200
+        
         self.ch_vars = {}
         for ch in range(1, 21):
             self.ch_vars[ch] = tk.StringVar(value = "Off")
@@ -91,6 +115,11 @@ class App:
         # 메인 화면
         self.main_frame = tk.Frame(self.root, bg="#e9e9e9")
         self.main_frame.pack(fill="both", expand=True)
+
+         # 하단: gauge UI 영역
+        self.lower_frame = tk.Frame(self.main_frame, bg="#dcdcdc", height=55)
+        self.lower_frame.pack(side="bottom", fill="x", padx=12, pady=(6, 10))
+        self.lower_frame.pack_propagate(False)
 
         # 상단: 채널 UI 영역
         self.upper_frame = tk.Frame(self.main_frame, bg="#e9e9e9") 
@@ -124,16 +153,11 @@ class App:
         self.right_panel = tk.Frame(self.content_frame, bg="#e9e9e9")
         self.right_panel.pack(side="left", fill="both", expand=True, padx=(24, 0))
 
-        # 하단: gauge UI 영역
-        self.lower_frame = tk.Frame(self.main_frame, bg="#dcdcdc", height=130)
-        self.lower_frame.pack(side="bottom", fill="x", padx=12, pady=(6, 10))
-        self.lower_frame.pack_propagate(False)
-
         self.build_channel_panel()
         self.build_view_panel()
+        self.build_gauge_panel()
         self.refresh_enabled_channels_snapshot()
         self.update_view_panel()
-        #self.build_gauge_panel()
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
@@ -290,6 +314,52 @@ class App:
 
         return {"frame": frame,"title_label": lbl_title,"value_label": lbl_value}
     
+    def build_gauge_panel(self):
+
+        self.gauge_container = tk.Frame(self.lower_frame, bg="#dcdcdc")
+        self.gauge_container.pack(fill="x", padx=12, pady= 0)
+        self.bin_widgets = []
+
+        for start, end in self.ir_bins:
+
+            item = tk.Frame(self.gauge_container, bg="#dcdcdc")
+            item.pack(side="left", fill="y", expand=True, padx=2)
+
+            lbl = tk.Label(
+                item,
+                text=f"{start}-{end}: 0%",
+                bg="#dcdcdc",
+                font=("Arial", 8)
+            )
+            lbl.pack(side="top", fill="x")
+
+            outer = tk.Frame(
+                item,
+                bg="white",
+                bd=1,
+                relief="solid",
+                height=16
+            )
+            outer.pack(side="top", fill="x", pady=(2, 0))
+            outer.pack_propagate(False)
+
+            fill = tk.Frame(
+                outer,
+                bg="#1f8f2e",
+                width=0
+            )
+            fill.place(x=0, y=0, relheight=1.0, width=0)
+
+            self.bin_widgets.append({
+                "label": lbl,
+                "outer": outer,
+                "fill": fill,
+                "range": (start, end)
+            })
+
+        self.root.after(200, self.update_gauge_panel)
+
+
     def update_view_panel(self):
         ch = self.current_view_ch
         sn = self.sn_vars[ch].get()
@@ -357,6 +427,7 @@ class App:
             self.current_view_ch = enabled[0]
             self.update_view_panel()
             self.redraw_graph()
+            self.update_gauge_panel()
             return
 
         idx = enabled.index(self.current_view_ch)
@@ -364,6 +435,7 @@ class App:
         self.current_view_ch = enabled[idx]
         self.update_view_panel()
         self.redraw_graph()
+        self.update_gauge_panel()
 
     def show_next_channel(self):
         enabled = list(self.enabled_channels_snapshot)
@@ -374,6 +446,7 @@ class App:
             self.current_view_ch = enabled[0]
             self.update_view_panel()
             self.redraw_graph()
+            self.update_gauge_panel()
             return
 
         idx = enabled.index(self.current_view_ch)
@@ -381,6 +454,7 @@ class App:
         self.current_view_ch = enabled[idx]
         self.update_view_panel()
         self.redraw_graph()
+        self.update_gauge_panel()
 
     def get_slave_and_relay(self, ch):
         slave_id = 100 + (ch -1) // 5
@@ -444,42 +518,92 @@ class App:
 
     def read_detector_data(self, ch):
         if self.client is None:
-            return False
+            return False, None 
 
         detector_slave_id = 1
 
         ok, result = self._read_ir_and_ratios(detector_slave_id)
         if not ok:
             print(f'[Ch: {ch}] detector read fail: {result}')
-            return False
+            return False, None
 
         ir, r395, r530 = result
-
-        # 최신값 버퍼 갱신
-        with self.data_lock:
-            self.latest_data[ch]["ir"] = ir
-            self.latest_data[ch]["r395"] = r395
-            self.latest_data[ch]["r530"] = r530
-            
+    
         print(f"[Ch{ch}] IrSize_430={ir}, IrRelRatio_395={r395:.1f}, IrRelRatio_530={r530:.1f}")
         
-        self.root.after(0, self._apply_channel_data_to_ui, ch, ir, r395, r530)
-        return True
+        return True, (ir, r395, r530)
     
-    def _apply_channel_data_to_ui(self, ch, ir, r395, r530):
-        self.channel_data[ch] = {"ir": ir,"r395": f"{r395:.1f}","r530": f"{r530:.1f}"}
+    def _update_ir_bin_count(self, ch, ir):
+        if ir is None:
+            return
+        
+        for idx, (start, end) in enumerate(self.ir_bins):
+            if start <= ir <= end:
+                self.channel_bin_counts[ch][idx] += 1
+                break
 
+    def update_gauge_panel(self):
+
+        ch = self.current_view_ch
+        counts = self.channel_bin_counts[ch]
+
+        for idx, widget in enumerate(self.bin_widgets):
+
+            start, end = widget["range"]
+            count = counts[idx]
+
+            percent = int((count / self.bin_target_count) * 100)
+
+            if percent > 100:
+                percent = 100
+
+            widget["label"].config(text=f"{start}-{end}: {percent}%")
+
+            outer = widget["outer"]
+            fill = widget["fill"]
+
+            outer.update_idletasks()
+
+            width = outer.winfo_width()
+            if width <= 1:
+                width = outer.winfo_reqwidth()
+            fill_width = int(width * percent / 100)
+
+            fill.place_configure(width=fill_width)
+
+    def record_channel_sample(self, ch, ir, r395, r530):
+        
+        # 화면 표시용 데이터
+        self.channel_data[ch] = {
+            "ir": ir,
+            "r395": f"{r395:.1f}",
+            "r530": f"{r530:.1f}"
+        }    
+
+        # 그래프 데이터 누적
         self.channel_plot_data[ch]["ir"].append(ir)
         self.channel_plot_data[ch]["r395"].append(r395)
         self.channel_plot_data[ch]["r530"].append(r530)
 
+        # 게이지 카운트 증가
+        self._update_ir_bin_count(ch, ir)
+
+        # 로그 버퍼 저장 (로그 동작 중일 때만)
+        if self.log_running and ch in self.log_buffers:
+            self.log_buffers[ch].append({
+                "ir": ir,
+                "r395": r395,
+                "r530": r530,
+            })
+        # 현재 보고 있는 채널이면 화면 갱신
         if ch == self.current_view_ch:
             self.update_view_panel()
             self.redraw_graph()
+            self.update_gauge_panel()
 
     def scan_one_channel(self, ch): # On 채널 스캔
         if self.client is None:
-            return  False
+            return False, None
         
         t0 = time.perf_counter()
 
@@ -490,26 +614,28 @@ class App:
 
         try:
             t1 = time.perf_counter()
+
             '''
             # 1) Relay On
             ok = self.write_relay_command(slave_id, relay_no) # 30ms 
         
             if ok is False:
-                return False
+                return False, None
             
             relay_turned_on = True
             '''
+
             t2 = time.perf_counter()
         
             # 2) 채널 선택 후 안정화 시간
-            time.sleep(0.02)    # Relay spec: 20ms
-        
+            time.sleep(0.02)
+
             t3 = time.perf_counter()
         
             # 3) Data read
-            ok = self.read_detector_data(ch) # 50ms
-            if ok is False:
-                return False
+            ok, result = self.read_detector_data(ch)
+            if not ok:
+                return False, None
 
             t4 = time.perf_counter()
         
@@ -518,21 +644,20 @@ class App:
                 f"settle={(t3-t2)*1000:.1f} ms, "
                 f"read={(t4-t3)*1000:.1f} ms, "
             )
-            return True
+            return True, result
 
         except Exception as e:
             print(f"[Ch{ch}] scan exception: {e}")
-            return False
+            return False, None
 
         finally:
             if relay_turned_on:
-                # 4) Relay All off
-                ok = self.write_relay_command(slave_id, 0)  # 30ms  
+                ok = self.write_relay_command(slave_id, 0)
 
                 if ok is False:
                     print(f"[Ch{ch}] relay off fail")
 
-                time.sleep(0.02)    # Relay spec: 20ms
+                time.sleep(0.02)
             
             t5 = time.perf_counter()
             print(f"[Ch{ch}] total={(t5-t0)*1000:.1f} ms")
@@ -543,7 +668,8 @@ class App:
             enabled_channels = list(self.enabled_channels_snapshot)
             
             if not enabled_channels:
-                time.sleep(0.2)
+                if self.stop_event.wait(timeout=0.2):
+                    break
                 continue
 
             for ch in enabled_channels:
@@ -551,9 +677,23 @@ class App:
                     break
 
                 try:
-                    self.scan_one_channel(ch)
+                    ok, result = self.scan_one_channel(ch)
+                    if not ok:
+                        continue
+
+                    ir, r395, r530 = result
+                    now = time.time()
+
+                    # 채널별 최소 1초 간격 기록
+                    if now - self.last_record_time[ch] >= self.record_interval:
+                        self.last_record_time[ch] = now
+                        self.root.after(0, self.record_channel_sample, ch, ir, r395, r530)
+
                 except Exception as e:
                     print("scan error:", e)
+           
+            if self.stop_event.wait(timeout=0.01):
+                break
 
         self.scan_running = False
         self.scan_thread = None
@@ -572,6 +712,8 @@ class App:
             if not enabled:
                 messagebox.showwarning("경고", "On 상태인 채널이 없습니다.")
                 return
+            for ch in range(1, 21):
+                self.last_record_time[ch] = 0.0
 
             self.stop_event.clear()
             self.scan_running = True    
@@ -633,6 +775,7 @@ class App:
 
         self.update_view_panel()
         self.redraw_graph()
+        self.update_gauge_panel()
 
     def _scan_com_ports(self):
         if list_ports is None:
@@ -732,6 +875,8 @@ class App:
         return name
 
     def save_log_buffers_to_csv(self):
+        timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+        
         for ch in self.logging_channels:
             rows = self.log_buffers.get(ch, [])
             if not rows:
@@ -740,7 +885,7 @@ class App:
             sn = self.sn_vars[ch].get().strip()
             safe_sn = self._safe_filename(sn)
 
-            filename = f"Ch{ch:02d}_{safe_sn}_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+            filename = f"Ch{ch:02d}_{safe_sn}_{timestamp}.csv"
             filepath = os.path.join(self.log_dir, filename)
 
             rows_sorted = sorted(rows, key=lambda x: x["ir"], reverse = False)
@@ -817,13 +962,7 @@ class App:
                 self.btn_scan_toggle.config(text="Start", state="normal")
             
             if self.log_running:
-                self.log_stop_event.set()
-
-                if self.log_thread is not None and self.log_thread.is_alive():
-                    self.log_thread.join(timeout=2.0)
-
                 self.log_running = False
-                self.log_thread = None
 
                 try:
                     self.save_log_buffers_to_csv()
@@ -843,48 +982,6 @@ class App:
             self.client = None
             self.conn_state = False
             self.btn_toggle.config(text="Connect")
-
-    def log_loop(self):
-        next_tick = int(time.time()) +1
-        
-        while not self.log_stop_event.is_set():
-            now = time.time()
-            sleep_time = next_tick - now
-            if sleep_time > 0:
-                if self.log_stop_event.wait(timeout=sleep_time):
-                    break
-
-            # 같은 tick 기준 전체 snapshot 확보
-            with self.data_lock:
-                snapshot = {}
-
-                for ch in self.logging_channels:
-                    snapshot[ch] = self.latest_data[ch].copy()
-
-            for ch, d in snapshot.items():
-                if d["ir"] is None:
-                    continue
-
-                try:
-                    self.log_buffers[ch].append({
-                        "ir": d["ir"],
-                        "r395": d["r395"],
-                        "r530": d["r530"],
-                    })
-                except Exception as e:
-                    print(f"[Ch{ch}] log buffer append error: {e}")            
-
-            next_tick += 1
-            now_after = time.time()
-            if next_tick <= now_after:
-                next_tick = int(now_after) + 1
-
-        self.log_running = False
-        self.log_thread = None        
-        self.root.after(0, self._on_log_stopped)
-    
-    def _on_log_stopped(self):
-        self.btn_log_toggle.config(text="Start log", state="normal")
         
     def on_close(self):
         try:
@@ -894,10 +991,7 @@ class App:
                     self.scan_thread.join(timeout=1.0)
             
             if self.log_running:
-                self.log_stop_event.set()
-                if self.log_thread is not None and self.log_thread.is_alive():
-                    self.log_thread.join(timeout=2.0)
-
+                self.log_running = False
                 try:
                     self.save_log_buffers_to_csv()
                 except Exception as e:
@@ -940,11 +1034,7 @@ class App:
             for ch in self.logging_channels:
                 self.log_buffers[ch] = []
            
-            self.log_stop_event.clear()
             self.log_running = True
-            self.log_thread = threading.Thread(target=self.log_loop, daemon=True)
-            self.log_thread.start()
-
             self.btn_log_toggle.config(text="Stop log")
 
             messagebox.showinfo(
@@ -953,14 +1043,8 @@ class App:
             )
         else:
             # Stop log
-            self.log_stop_event.set()
             self.btn_log_toggle.config(state="disabled")
-
-            if self.log_thread is not None and self.log_thread.is_alive():
-                self.log_thread.join(timeout=2.0)
-
             self.log_running = False
-            self.log_thread = None
             
             try:
                 self.save_log_buffers_to_csv()
@@ -975,15 +1059,8 @@ class App:
             self.btn_log_toggle.config(text="Start log", state="normal")
             messagebox.showinfo("Log Stop", "로그 저장 종료")
 
+
 if __name__ == "__main__":
     root = tk.Tk()
     App(root)
     root.mainloop()
-
-
-
-
-
-
-
- 
