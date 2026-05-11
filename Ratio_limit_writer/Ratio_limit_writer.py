@@ -661,7 +661,22 @@ class App:
             return
 
         try:
-            df = pd.read_csv(path, encoding="utf-8-sig")
+            #df = pd.read_csv(path, encoding="utf-8-sig")
+            encodings = ["utf-8-sig", "utf-8", "cp949", "euc-kr", "utf-16"]
+
+            df = None
+
+            for enc in encodings:
+                try:
+                    df = pd.read_csv(path, encoding=enc)
+                    print(f"CSV loaded with encoding: {enc}")
+                    break
+
+                except Exception:
+                    continue
+
+            if df is None:
+                raise ValueError("지원하지 않는 CSV 인코딩입니다.")
 
             if len(df.columns) == 0:
                 raise ValueError("헤더가 없습니다.")
